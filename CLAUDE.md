@@ -35,21 +35,24 @@ Remote: `https://github.com/ekkSoft/claude-usage-tray`. No tests or lint config.
 - Two display modes: the label above is "maximize"; clicking its time ("⏳ 02h11m (06m)") switches to "minimize",
   a round mini clock (`MiniClock`, drawn by `draw_mini_clock_image` with PIL at 4x and shrunk; the parts that never
   move are cached in `draw_mini_clock_background`). It looks like a stopwatch: a Claude orange case and a gray bezel,
-  both lit from above, a face lighter in the middle, two muted dark gray knobs with grip lines at about 11 and 1
-  o'clock (bands that follow the dial's edge), tapered needles under an orange hub (no glass shine: it hurt
+  both lit from above, a face lighter in the middle, a muted dark gray crown with grip lines at 3 o'clock
+  (a band that follows the dial's edge, `MINI_CLOCK_CROWN_*`), tapered needles under an orange hub (no glass shine: it hurt
   readability). Colors and sizes
-  are the `MINI_CLOCK_*` constants; the window is 6% taller than wide. Corners are see-through with
+  are the `MINI_CLOCK_*` constants; the window is 10% wider than tall (room for the crown). Corners are see-through with
   `-transparentcolor`, which is all or nothing, so the outline can't fade and there is no shadow. Full circle = the
   5-hour window: hour + 10-minute ticks, long blue needle = time left (a faint blue track follows it from 12
-  o'clock), short needle (always green) = usage left (full turn = 100%), a thin arc fading red to orange from 12
-  o'clock marks the last 10% left (`MINI_CLOCK_RED_ZONE_PERCENT_LEFT`), the account name letter-spaced on the face
-  above 6 o'clock like a watch brand (red when signed out). Drag it from anywhere; a click without dragging on the
-  name opens `AccountPanel` (above the clock); on the right knob it switches the dial between the 5-hour window
-  and the week; on the left knob or anywhere else it goes back to the full label (hand cursor over the knobs and
-  the name). Week mode ("7D" above the hub instead of "5H"): full circle = 7 days, day + 6-hour ticks, long
+  o'clock), short needle (always green) = usage left (full turn = 100%), the account name letter-spaced on the face
+  above the hub like a watch brand (red when signed out); a small chronograph-style sub-dial at 6 o'clock
+  (`MINI_CLOCK_SUB_DIAL_*`; two small needles and a hub on a plain dark disc, no rim or ticks) shows the other window (the week under the 5-hour dial and the other way round, its
+  needle colors say which). Drag it from anywhere; a click without dragging on the
+  name opens `AccountPanel` (above the clock); on the sub-dial it swaps the big dial and the sub-dial (5-hour
+  window ⇄ week); on the crown or anywhere else it goes back to the full label (hand cursor over the crown, the
+  sub-dial and the name). Week on the big dial: full circle = 7 days, day + 6-hour ticks, long
   gray needle = time left until the weekly reset (how much SHOULD be left), short Claude orange needle = weekly
   usage left (the weekly bars' colors). Saved as
   `clockMode` ("5h" / "week") in the settings.
+  Resting the pointer on the clock for 0.5 s (`MINI_CLOCK_GRAPH_HOVER_DELAY_MS`) shows the usage history graph
+  above it (the same `UsageHistoryGraph`); not over the crown or the sub-dial; a click or a drag hides it.
   Switching keeps the bottom-right corner; the mode is saved as `displayMode` ("full" / "mini") in the settings.
 - Each successful fetch also appends a line to `~/.claude/usage-history.jsonl` (`at`, `accountFolder`,
   `fiveHourPercentUsed`, `fiveHourResetsAt`; kept 24 h). Hovering over the "⚡ 081% (03%)" text or the usage-left bar
