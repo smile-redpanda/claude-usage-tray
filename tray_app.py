@@ -32,6 +32,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pystray
+import functools
 import math
 
 from PIL import Image, ImageDraw, ImageFont, ImageTk
@@ -81,7 +82,31 @@ ACCOUNT_BUTTON_TEXT_COLOR = "#dddddd"
 ACCOUNT_LOGGED_OUT_TEXT_COLOR = "#ff6b6b"  # red: the account is signed out
 LOGIN_BUTTON_COLOR = "#3a6ea5"
 MINI_CLOCK_SIZE_PIXELS = 100  # the mini clock's width and height at 100% Windows scaling
-MINI_CLOCK_RIM_COLOR = "#9a9a9a"  # light enough that the round clock stands out on dark windows
+# The mini clock's metal parts, each a gradient lit from above (top color, bottom color): the Claude orange case,
+# the gray bezel inside it (light enough that the clock stands out on dark windows), and the stopwatch knobs. The face
+# is lighter in the middle than at its edge.
+MINI_CLOCK_CASE_COLORS = ("#f2a385", "#b4532f")
+MINI_CLOCK_BEZEL_COLORS = ("#d0d0d0", "#5a5a5a")
+MINI_CLOCK_KNOB_COLORS = ("#7c7c7c", "#4e4e4e")
+MINI_CLOCK_KNOB_RIDGE_COLOR = "#3a3a3a"  # the grip lines across each knob
+MINI_CLOCK_FACE_COLORS = ("#30302f", "#141414")  # middle, edge
+MINI_CLOCK_MODE_MARK_COLOR = "#8a8a8a"  # the small "5H" / "7D" above the hub saying which window the dial shows
+MINI_CLOCK_SUPERSAMPLE = 4  # drawn this many times larger and shrunk, so the edges are smooth
+# The knobs: thin bands that follow the dial's edge, centered at 12 o'clock -/+ this angle, this long, reaching this
+# far from the middle (in fractions of the dial's radius). Clicking the left one switches to the full label.
+MINI_CLOCK_KNOB_ANGLE_DEGREES = 38
+MINI_CLOCK_KNOB_SPAN_DEGREES = 20
+MINI_CLOCK_KNOB_OUTER_DISTANCE = 1.17
+# The account name on the face, like a watch's brand: this far below the middle and this tall (in fractions of the
+# dial's radius). Clicking it also opens the account panel.
+MINI_CLOCK_NAME_DISTANCE = 0.42
+MINI_CLOCK_NAME_SIZE = 0.19
+MINI_CLOCK_NAME_LETTER_SPACING = 0.04
+MINI_CLOCK_USAGE_NEEDLE_COLOR = "#7ee2a0"  # the short needle: always this color; the red zone shows when it's low
+# A thin red arc on the dial from 12 o'clock to where this much usage is left, like a gauge's red line: the same
+# 90%-used point where the label's usage color turns red.
+MINI_CLOCK_RED_ZONE_PERCENT_LEFT = 10
+MINI_CLOCK_RED_ZONE_COLORS = ("#ff3b3b", "#ff9a3c")  # at 12 o'clock, at its far end
 DRAG_HANDLE_COLOR ="#5a5a5a"  # the grip of dots at the label's left end
 DRAG_HANDLE_HOVER_COLOR = "#cccccc"
 ALERT_TEXT_COLOR ="#ffb347"  # orange: a problem shown in the account panel
@@ -709,79 +734,279 @@ class AccountPanel:
             ).grid(row=len(account_rows) + 1 + alert_number, column=0, columnspan=5, sticky="we", pady=(4, 0))
 
 
-def draw_mini_clock_image(
-    size_pixels, time_left_fraction, usage_left_fraction, usage_color, account_name, account_name_color
-):
-    """The minimized display: a round clock face whose full circle is the 5-hour window. Hour ticks (5) and 10-minute
-    ticks; the long blue needle points at the time left, the short one (usage color) at the usage left (a full turn =
-    100%); the account name in the middle. Drawn 4x larger and shrunk, so the
-    edges are smooth. Returns an RGBA image (transparent outside the circle)."""
-    supersample = 4
-    big_size = size_pixels * supersample
-    image = Image.new("RGBA", (big_size, big_size), (0, 0, 0, 0))
-    drawing = ImageDraw.Draw(image)
-    center = big_size / 2
-    radius = big_size / 2 - supersample
+def mini_clock_crown_height(size_pixels):
+    """How much taller than wide the mini clock is: the room for the stopwatch knobs that stick out above the dial."""
+    return round(size_pixels * 0.06)
 
-    def point_at(angle_fraction, distance):
+
+def mini_clock_spot_at(size_pixels, x, y):
+    """Which clickable spot a point in the mini clock (in pixels) is on: "knob" (the left knob: back to the full
+    label), "right_knob" (switches the dial between the 5-hour window and the week), "name" (the account name on the
+    face: the account panel), or None."""
+    (knob_x, knob_y), radius = mini_clock_left_knob_center(size_pixels)
+    if math.hypot(x - knob_x, y - knob_y) <= radius * 0.24:
+        return "knob"
+    if math.hypot(x - (size_pixels - knob_x), y - knob_y) <= radius * 0.24:  # the right knob mirrors the left one
+        return "right_knob"
+    name_x = size_pixels / 2
+    name_y = mini_clock_crown_height(size_pixels) + size_pixels / 2 + radius * MINI_CLOCK_NAME_DISTANCE
+    if abs(x - name_x) <= radius * 0.35 and abs(y - name_y) <= radius * 0.16:
+        return "name"
+    return None
+
+
+def mini_clock_left_knob_center(size_pixels, scale=1):
+    """Where the middle of the left knob is in the mini clock image (in pixels, times scale), and the dial's radius."""
+    radius = (size_pixels / 2 - 1) * scale
+    center_x = size_pixels / 2 * scale
+    center_y = (mini_clock_crown_height(size_pixels) + size_pixels / 2) * scale
+    distance = radius * (1 + MINI_CLOCK_KNOB_OUTER_DISTANCE) / 2
+    angle = math.radians(-MINI_CLOCK_KNOB_ANGLE_DEGREES)
+    return (center_x + distance * math.sin(angle), center_y - distance * math.cos(angle)), radius
+
+
+def hex_to_rgb(color):
+    return tuple(int(color[index:index + 2], 16) for index in (1, 3, 5))
+
+
+def mix_colors(first_color, second_color, fraction):
+    """An (r, g, b) part way (0..1) from first_color to second_color ("#rrggbb")."""
+    first, second = hex_to_rgb(first_color), hex_to_rgb(second_color)
+    return tuple(round(first[index] + (second[index] - first[index]) * fraction) for index in range(3))
+
+
+def vertical_gradient_image(size, top_color, bottom_color, top_y, bottom_y):
+    """An image of the given size: top_color above top_y, bottom_color below bottom_y, blended between."""
+    width, height = size
+    image = Image.new("RGBA", size)
+    drawing = ImageDraw.Draw(image)
+    for y in range(height):
+        fraction = min(1.0, max(0.0, (y - top_y) / max(1, bottom_y - top_y)))
+        drawing.line((0, y, width, y), fill=mix_colors(top_color, bottom_color, fraction) + (255,))
+    return image
+
+
+def paint_through_mask(image, mask, source):
+    """Lay source onto image where the "L" mask is set."""
+    image.alpha_composite(Image.composite(source, Image.new("RGBA", image.size, (0, 0, 0, 0)), mask))
+
+
+class MiniClockGeometry:
+    """Sizes of the mini clock, drawn MINI_CLOCK_SUPERSAMPLE times larger than shown."""
+
+    def __init__(self, size_pixels):
+        self.supersample = MINI_CLOCK_SUPERSAMPLE
+        big_size = size_pixels * self.supersample
+        self.width = big_size
+        self.height = big_size + mini_clock_crown_height(size_pixels) * self.supersample
+        self.center_x = big_size / 2
+        self.center_y = self.height - big_size / 2
+        self.radius = big_size / 2 - self.supersample
+
+    def point_at(self, angle_fraction, distance):
         """Clockwise from 12 o'clock: angle_fraction 0..1 of a full turn."""
         angle = angle_fraction * 2 * math.pi
-        return center + distance * math.sin(angle), center - distance * math.cos(angle)
+        return self.center_x + distance * math.sin(angle), self.center_y - distance * math.cos(angle)
 
-    # Two rings: Claude orange on the outside, then the light gray rim just inside it.
-    drawing.ellipse(
-        (center - radius, center - radius, center + radius, center + radius),
-        fill=WEEKLY_LEFT_FULL_DAY_COLOR,
+    def circle_box(self, distance):
+        return (self.center_x - distance, self.center_y - distance, self.center_x + distance, self.center_y + distance)
+
+
+@functools.lru_cache(maxsize=4)
+def draw_mini_clock_background(size_pixels, clock_mode="5h"):
+    """The parts of the mini clock that never move, at MINI_CLOCK_SUPERSAMPLE x size: the knobs, the case, the
+    bezel, the face, the ticks (per clock_mode: "5h" or "week") and the red zone. Cached; callers copy it before
+    drawing on it."""
+    geometry = MiniClockGeometry(size_pixels)
+    supersample, radius = geometry.supersample, geometry.radius
+    size = (geometry.width, geometry.height)
+    image = Image.new("RGBA", size, (0, 0, 0, 0))
+    dial_top, dial_bottom = geometry.center_y - radius, geometry.center_y + radius
+
+    # Two knobs like a stopwatch's pushers: metal bands with round ends that follow the dial's edge just outside it
+    # (their inner part goes under the case), with three grip lines across each.
+    knob_outer_distance = radius * MINI_CLOCK_KNOB_OUTER_DISTANCE
+    knob_thickness = knob_outer_distance - radius * 0.9
+    knob_mask = Image.new("L", size, 0)
+    knob_mask_drawing = ImageDraw.Draw(knob_mask)
+    for knob_angle_degrees in (-MINI_CLOCK_KNOB_ANGLE_DEGREES, MINI_CLOCK_KNOB_ANGLE_DEGREES):
+        start_degrees = knob_angle_degrees - MINI_CLOCK_KNOB_SPAN_DEGREES / 2
+        end_degrees = knob_angle_degrees + MINI_CLOCK_KNOB_SPAN_DEGREES / 2
+        # PIL's arc angles start at 3 o'clock; ours at 12.
+        knob_mask_drawing.arc(
+            geometry.circle_box(knob_outer_distance), start_degrees - 90, end_degrees - 90, fill=255,
+            width=round(knob_thickness),
+        )
+        for end_angle in (start_degrees, end_degrees):
+            end_x, end_y = geometry.point_at(end_angle / 360, knob_outer_distance - knob_thickness / 2)
+            knob_mask_drawing.ellipse(
+                (end_x - knob_thickness / 2, end_y - knob_thickness / 2,
+                 end_x + knob_thickness / 2, end_y + knob_thickness / 2),
+                fill=255,
+            )
+    paint_through_mask(
+        image, knob_mask, vertical_gradient_image(size, *MINI_CLOCK_KNOB_COLORS, 0, geometry.center_y - radius * 0.55)
     )
-    orange_ring_width = 2 * supersample
-    drawing.ellipse(
-        (center - radius + orange_ring_width, center - radius + orange_ring_width,
-         center + radius - orange_ring_width, center + radius - orange_ring_width),
-        fill=LABEL_BACKGROUND_COLOR, outline=MINI_CLOCK_RIM_COLOR, width=2 * supersample,
+    drawing = ImageDraw.Draw(image)
+    for knob_angle_degrees in (-MINI_CLOCK_KNOB_ANGLE_DEGREES, MINI_CLOCK_KNOB_ANGLE_DEGREES):
+        for ridge_offset_degrees in (-5, 0, 5):
+            ridge_fraction = (knob_angle_degrees + ridge_offset_degrees) / 360
+            drawing.line(
+                (geometry.point_at(ridge_fraction, radius * 1.02),
+                 geometry.point_at(ridge_fraction, knob_outer_distance - 1.2 * supersample)),
+                fill=MINI_CLOCK_KNOB_RIDGE_COLOR, width=supersample,
+            )
+
+    # The orange case, then the gray bezel just inside it, both lit from above; then the face, lighter in the middle.
+    for inset, colors in ((0, MINI_CLOCK_CASE_COLORS), (2 * supersample, MINI_CLOCK_BEZEL_COLORS)):
+        ring_mask = Image.new("L", size, 0)
+        ImageDraw.Draw(ring_mask).ellipse(geometry.circle_box(radius - inset), fill=255)
+        paint_through_mask(image, ring_mask, vertical_gradient_image(size, *colors, dial_top, dial_bottom))
+    face_mask = Image.new("L", size, 0)
+    ImageDraw.Draw(face_mask).ellipse(geometry.circle_box(radius - 4 * supersample), fill=255)
+    glow_size = round(radius * 2 * 1.42)
+    glow = Image.new("L", size, 255)
+    glow.paste(
+        Image.radial_gradient("L").resize((glow_size, glow_size)),
+        (round(geometry.center_x - glow_size / 2), round(geometry.center_y - glow_size / 2)),
     )
-    # Ticks: every 10 minutes a short dim one, every hour a long bright one (300 minutes = a full turn).
-    for minute in range(0, FIVE_HOUR_WINDOW_MINUTES, 10):
-        is_hour = minute % 60 == 0
-        tick_length = radius * (0.16 if is_hour else 0.07)
+    middle_color, edge_color = MINI_CLOCK_FACE_COLORS
+    face = Image.composite(
+        Image.new("RGBA", size, hex_to_rgb(edge_color) + (255,)),
+        Image.new("RGBA", size, hex_to_rgb(middle_color) + (255,)),
+        glow,
+    )
+    paint_through_mask(image, face_mask, face)
+
+    # Ticks, a long bright one per big step and short dim ones between: in the 5-hour mode every hour and every 10
+    # minutes (5 x 6 ticks a turn), in the week mode every day and every 6 hours (7 x 4).
+    drawing = ImageDraw.Draw(image)
+    big_step_count, small_steps_per_big_step = (7, 4) if clock_mode == "week" else (5, 6)
+    tick_count = big_step_count * small_steps_per_big_step
+    for tick_number in range(tick_count):
+        is_big = tick_number % small_steps_per_big_step == 0
+        tick_length = radius * (0.15 if is_big else 0.06)
         drawing.line(
-            (point_at(minute / FIVE_HOUR_WINDOW_MINUTES, radius * 0.9 - tick_length),
-             point_at(minute / FIVE_HOUR_WINDOW_MINUTES, radius * 0.9)),
-            fill="#bbbbbb" if is_hour else "#5a5a5a", width=(2 if is_hour else 1) * supersample,
+            (geometry.point_at(tick_number / tick_count, radius * 0.86 - tick_length),
+             geometry.point_at(tick_number / tick_count, radius * 0.86)),
+            fill="#e8e8e8" if is_big else "#5e5e5e", width=(2 if is_big else 1) * supersample,
         )
 
-    def draw_needle(fraction, length, color, width):
-        tip = point_at(max(0.0, min(1.0, fraction)), length)
-        drawing.line((center, center, *tip), fill=color, width=width)
-        tip_radius = width / 2
-        drawing.ellipse((tip[0] - tip_radius, tip[1] - tip_radius, tip[0] + tip_radius, tip[1] + tip_radius), fill=color)
+    # The red zone, just inside the bezel: red at 12 o'clock fading to orange at its far end.
+    red_zone_fraction = MINI_CLOCK_RED_ZONE_PERCENT_LEFT / 100
+    step_count = 24
+    for step in range(step_count):
+        drawing.arc(
+            geometry.circle_box(radius * 0.9),
+            -90 + 360 * red_zone_fraction * step / step_count,
+            -90 + 360 * red_zone_fraction * (step + 1) / step_count + 0.5,
+            fill=mix_colors(*MINI_CLOCK_RED_ZONE_COLORS, step / (step_count - 1)) + (255,),
+            width=2 * supersample,
+        )
+    return image
+
+
+def draw_mini_clock_image(
+    size_pixels, time_left_fraction, usage_left_fraction, account_name, account_name_color, clock_mode="5h"
+):
+    """The minimized display: a round clock face whose full circle is the 5-hour window (clock_mode "5h": hour and
+    10-minute ticks) or the week ("week": day and 6-hour ticks), with a small "5H" / "7D" above the hub saying which.
+    The long blue needle points at the time left (a faint blue track follows it from 12 o'clock), the short
+    green one at the usage left (a full turn = 100%; a thin red arc from 12 o'clock marks the last
+    MINI_CLOCK_RED_ZONE_PERCENT_LEFT %). Made to look like a stopwatch: a metal case and bezel lit from above, two
+    knobs at about 11 and 1 o'clock and a hub over the needles; the account name sits on the face
+    above 6 o'clock like a watch brand. Drawn 4x larger and shrunk, so the edges are smooth. The image is
+    mini_clock_crown_height(size_pixels) taller than wide. Returns an RGBA image (transparent outside the shape)."""
+    geometry = MiniClockGeometry(size_pixels)
+    supersample, radius = geometry.supersample, geometry.radius
+    center_x, center_y = geometry.center_x, geometry.center_y
+    image = draw_mini_clock_background(size_pixels, clock_mode).copy()
+    # Needle colors follow the label's bars: blue time / green usage for the 5-hour window, gray "should be left" /
+    # Claude orange usage for the week.
+    if clock_mode == "week":
+        time_needle_color, usage_needle_color = WEEKLY_EXPECTED_LEFT_FULL_DAY_COLOR, WEEKLY_LEFT_FULL_DAY_COLOR
+    else:
+        time_needle_color, usage_needle_color = TIME_LEFT_COLOR, MINI_CLOCK_USAGE_NEEDLE_COLOR
+    drawing = ImageDraw.Draw(image)
+
+    try:
+        mode_mark_font = ImageFont.truetype("seguisb.ttf", round(radius * 0.14))
+    except OSError:
+        mode_mark_font = ImageFont.load_default()
+    drawing.text(
+        (center_x, center_y - radius * 0.38), "7D" if clock_mode == "week" else "5H", font=mode_mark_font,
+        anchor="mm", fill=MINI_CLOCK_MODE_MARK_COLOR,
+    )
 
     if time_left_fraction is not None:
-        draw_needle(time_left_fraction, radius * 0.8, TIME_LEFT_COLOR, 3 * supersample)
-    if usage_left_fraction is not None:
-        draw_needle(usage_left_fraction, radius * 0.55, usage_color, 5 * supersample)
+        drawing.arc(
+            geometry.circle_box(radius * 0.66), -90, -90 + 360 * max(0.0, min(1.0, time_left_fraction)),
+            fill=hex_to_rgb(time_needle_color) + (70,), width=round(2.5 * supersample),
+        )
 
     if account_name:
         try:
-            name_font = ImageFont.truetype("segoeuib.ttf", round(radius * 0.3))
+            name_font = ImageFont.truetype("seguisb.ttf", round(radius * MINI_CLOCK_NAME_SIZE))
         except OSError:
             name_font = ImageFont.load_default()
-        drawing.text(
-            (center, center), account_name.upper(), font=name_font, anchor="mm", fill=account_name_color,
-            stroke_width=round(1.5 * supersample), stroke_fill=LABEL_BACKGROUND_COLOR,
+        name_text = account_name.upper()
+        letter_spacing = radius * MINI_CLOCK_NAME_LETTER_SPACING
+        letter_widths = [drawing.textlength(letter, font=name_font) for letter in name_text]
+        letter_x = center_x - (sum(letter_widths) + letter_spacing * (len(name_text) - 1)) / 2
+        for letter, letter_width in zip(name_text, letter_widths):
+            drawing.text(
+                (letter_x + letter_width / 2, center_y + radius * MINI_CLOCK_NAME_DISTANCE), letter, font=name_font,
+                anchor="mm", fill=account_name_color,
+            )
+            letter_x += letter_width + letter_spacing
+
+    def draw_needle(fraction, length, tail_length, base_width, tip_width, color):
+        """A needle narrowing from its base (a short tail behind the middle) to a round tip."""
+        angle = max(0.0, min(1.0, fraction)) * 2 * math.pi
+        along_x, along_y = math.sin(angle), -math.cos(angle)
+        across_x, across_y = -along_y, along_x
+        tip_x, tip_y = center_x + along_x * length, center_y + along_y * length
+        base_x, base_y = center_x - along_x * tail_length, center_y - along_y * tail_length
+        drawing.polygon(
+            [(base_x + across_x * base_width / 2, base_y + across_y * base_width / 2),
+             (tip_x + across_x * tip_width / 2, tip_y + across_y * tip_width / 2),
+             (tip_x - across_x * tip_width / 2, tip_y - across_y * tip_width / 2),
+             (base_x - across_x * base_width / 2, base_y - across_y * base_width / 2)],
+            fill=color,
         )
-    return image.resize((size_pixels, size_pixels), Image.LANCZOS)
+        drawing.ellipse(
+            (tip_x - tip_width / 2, tip_y - tip_width / 2, tip_x + tip_width / 2, tip_y + tip_width / 2), fill=color
+        )
+
+    if usage_left_fraction is not None:
+        draw_needle(
+            usage_left_fraction, radius * 0.52, radius * 0.08, 6 * supersample, 3.5 * supersample,
+            usage_needle_color,
+        )
+    if time_left_fraction is not None:
+        draw_needle(
+            time_left_fraction, radius * 0.8, radius * 0.14, 3.5 * supersample, 1.5 * supersample, time_needle_color
+        )
+    # The hub over the needles' middle: Claude orange with a dark dot.
+    drawing.ellipse(geometry.circle_box(radius * 0.075), fill=WEEKLY_LEFT_FULL_DAY_COLOR)
+    drawing.ellipse(geometry.circle_box(radius * 0.03), fill="#1a1a1a")
+
+    return image.resize((size_pixels, size_pixels + mini_clock_crown_height(size_pixels)), Image.LANCZOS)
 
 
 class MiniClock:
     """The minimized display: a round borderless always-on-top window showing draw_mini_clock_image. Drag it from
-    anywhere; a click without dragging calls on_click (back to the full label)."""
+    anywhere; a click without dragging calls on_name_click on the account name, on_right_knob_click on the right knob, else on_click (back
+    to the full label)."""
 
     # The color Windows makes see-through, so only the round face shows. Nearly black, so the smoothed edge pixels
     # (a mix of the face and this color) still look like part of the dark rim.
     TRANSPARENT_COLOR = "#010101"
 
-    def __init__(self, tk_root, on_click, on_right_click, on_moved):
+    def __init__(self, tk_root, on_click, on_name_click, on_right_knob_click, on_right_click, on_moved):
         self.on_click = on_click
+        self.on_right_knob_click = on_right_knob_click
+        self.on_name_click = on_name_click
         self.on_moved = on_moved
         self.window = tkinter.Toplevel(tk_root)
         self.window.withdraw()
@@ -791,7 +1016,8 @@ class MiniClock:
         self.window.attributes("-transparentcolor", self.TRANSPARENT_COLOR)
         self.size_pixels = round(MINI_CLOCK_SIZE_PIXELS * tk_root.winfo_fpixels("1i") / 96)
         self.canvas = tkinter.Canvas(
-            self.window, width=self.size_pixels, height=self.size_pixels, background=self.TRANSPARENT_COLOR,
+            self.window, width=self.size_pixels, height=self.size_pixels + mini_clock_crown_height(self.size_pixels),
+            background=self.TRANSPARENT_COLOR,
             highlightthickness=0, borderwidth=0, cursor="fleur",
         )
         self.canvas.pack()
@@ -802,27 +1028,34 @@ class MiniClock:
         self.is_dragging = False
         self.canvas.bind("<ButtonPress-1>", self.on_press)
         self.canvas.bind("<B1-Motion>", self.on_motion)
+        self.canvas.bind("<Motion>", self.show_cursor_for_spot)
         self.canvas.bind("<ButtonRelease-1>", self.on_release)
         self.canvas.bind("<Button-3>", on_right_click)
         self.shown_drawing_inputs = None
 
-    def draw(self, time_left_fraction, usage_left_fraction, usage_color, account_name, account_name_color):
+    def draw(self, time_left_fraction, usage_left_fraction, account_name, account_name_color, clock_mode="5h"):
         drawing_inputs = (
             None if time_left_fraction is None else round(time_left_fraction, 3),
             None if usage_left_fraction is None else round(usage_left_fraction, 3),
-            usage_color, account_name, account_name_color,
+            account_name, account_name_color, clock_mode,
         )
         if drawing_inputs == self.shown_drawing_inputs:
             return
         self.shown_drawing_inputs = drawing_inputs
         clock_image = draw_mini_clock_image(
-            self.size_pixels, time_left_fraction, usage_left_fraction, usage_color, account_name, account_name_color
+            self.size_pixels, time_left_fraction, usage_left_fraction, account_name, account_name_color, clock_mode
         )
         # Flatten onto the see-through color (fully transparent pixels become see-through).
         flattened_image = Image.new("RGBA", clock_image.size, self.TRANSPARENT_COLOR)
         flattened_image.alpha_composite(clock_image)
         self.photo_image = ImageTk.PhotoImage(flattened_image.convert("RGB"))
         self.canvas.itemconfigure(self.canvas_image, image=self.photo_image)
+
+    def show_cursor_for_spot(self, event):
+        """A hand over the clickable spots (the knobs, the name); the move cursor elsewhere."""
+        cursor = "hand2" if mini_clock_spot_at(self.size_pixels, event.x, event.y) else "fleur"
+        if self.canvas.cget("cursor") != cursor:
+            self.canvas.configure(cursor=cursor)
 
     def on_press(self, event):
         self.press_position = (event.x_root, event.y_root)
@@ -846,7 +1079,13 @@ class MiniClock:
         self.press_position = None
         self.is_dragging = False
         if was_click:
-            self.on_click()
+            spot = mini_clock_spot_at(self.size_pixels, event.x, event.y)
+            if spot == "name":
+                self.on_name_click()
+            elif spot == "right_knob":
+                self.on_right_knob_click()
+            else:
+                self.on_click()
 
 
 class FloatingUsageLabel:
@@ -855,7 +1094,7 @@ class FloatingUsageLabel:
 
     def __init__(
         self, tk_root, on_quit_requested, on_login_requested, on_account_button_clicked, read_graph_history_entries,
-        on_display_mode_changed=None,
+        on_display_mode_changed=None, clock_mode="5h", on_clock_mode_changed=None,
     ):
         self.tk_root = tk_root
         self.read_graph_history_entries = read_graph_history_entries
@@ -1008,11 +1247,18 @@ class FloatingUsageLabel:
         self.mini_clock = MiniClock(
             tk_root,
             on_click=self.switch_to_full_label,
+            on_name_click=on_account_button_clicked,
+            on_right_knob_click=self.toggle_clock_mode,
             on_right_click=lambda event: right_click_menu.tk_popup(event.x_root, event.y_root),
             on_moved=self.note_moved_by_hand,
         )
+        # The mini clock shows the 5-hour window ("5h") or the week ("week"); its right knob switches. Both sets of
+        # numbers are kept, so switching redraws at once.
+        self.clock_mode = clock_mode
+        self.on_clock_mode_changed = on_clock_mode_changed
         self.clock_inputs = {
-            "time_left_fraction": None, "usage_left_fraction": None, "usage_color": "#bbbbbb",
+            "time_left_fraction": None, "usage_left_fraction": None,
+            "week_time_left_fraction": None, "week_usage_left_fraction": None,
             "account_name": "", "account_name_color": ACCOUNT_BUTTON_TEXT_COLOR,
         }
         for time_widget in (self.time_left_text, self.time_of_last_drop_text):
@@ -1061,8 +1307,22 @@ class FloatingUsageLabel:
             self.on_display_mode_changed(minimized)
 
     def redraw_mini_clock(self):
-        if self.is_minimized:
-            self.mini_clock.draw(**self.clock_inputs)
+        if not self.is_minimized:
+            return
+        is_week = self.clock_mode == "week"
+        self.mini_clock.draw(
+            time_left_fraction=self.clock_inputs["week_time_left_fraction" if is_week else "time_left_fraction"],
+            usage_left_fraction=self.clock_inputs["week_usage_left_fraction" if is_week else "usage_left_fraction"],
+            account_name=self.clock_inputs["account_name"],
+            account_name_color=self.clock_inputs["account_name_color"],
+            clock_mode=self.clock_mode,
+        )
+
+    def toggle_clock_mode(self):
+        self.clock_mode = "5h" if self.clock_mode == "week" else "week"
+        self.redraw_mini_clock()
+        if self.on_clock_mode_changed:
+            self.on_clock_mode_changed(self.clock_mode)
 
     def show_usage_history_graph(self, event=None):
         if not self.usage_history_graph.is_showing():
@@ -1136,10 +1396,10 @@ class FloatingUsageLabel:
         minutes_left_in_week=None,
     ):
         """Fractions are 0..1; None (unknown) draws an empty track rather than a guess."""
-        self.weekly_usage_left_bar.show_fraction(None if weekly_percent_used is None else 1 - weekly_percent_used / 100)
-        self.weekly_expected_left_bar.show_fraction(
-            None if minutes_left_in_week is None else minutes_left_in_week / (7 * 24 * 60)
-        )
+        week_usage_left_fraction = None if weekly_percent_used is None else 1 - weekly_percent_used / 100
+        week_time_left_fraction = None if minutes_left_in_week is None else minutes_left_in_week / (7 * 24 * 60)
+        self.weekly_usage_left_bar.show_fraction(week_usage_left_fraction)
+        self.weekly_expected_left_bar.show_fraction(week_time_left_fraction)
         self.set_slot_text(self.time_left_text, time_text)
         self.set_slot_text(self.usage_percent_text, usage_percent_text, foreground=usage_color)
         # No drop yet (but numbers showing): all-gray "(00%)" / "(00s)" placeholders, so the spots are never blank.
@@ -1158,7 +1418,8 @@ class FloatingUsageLabel:
         self.usage_left_bar.show_fraction(usage_left_fraction, usage_color)
         self.time_left_bar.show_fraction(time_left_fraction)
         self.clock_inputs.update(
-            time_left_fraction=time_left_fraction, usage_left_fraction=usage_left_fraction, usage_color=usage_color
+            time_left_fraction=time_left_fraction, usage_left_fraction=usage_left_fraction,
+            week_time_left_fraction=week_time_left_fraction, week_usage_left_fraction=week_usage_left_fraction,
         )
         self.redraw_mini_clock()
         if not self.user_has_moved_label:
@@ -1281,6 +1542,8 @@ class UsageTrayApp:
             on_account_button_clicked=self.toggle_account_panel,
             read_graph_history_entries=self.read_selected_account_history,
             on_display_mode_changed=self.save_display_mode,
+            clock_mode="week" if read_tray_settings().get("clockMode") == "week" else "5h",
+            on_clock_mode_changed=self.save_clock_mode,
         )
         # Start in the mode it was left in (full label or mini clock).
         if read_tray_settings().get("displayMode") == "mini":
@@ -1313,6 +1576,12 @@ class UsageTrayApp:
             ),
         )
         self.account_changed_event.set()  # show the account name on the label once the loop starts
+
+    @staticmethod
+    def save_clock_mode(clock_mode):
+        tray_settings = read_tray_settings()
+        tray_settings["clockMode"] = clock_mode
+        save_tray_settings(tray_settings)
 
     @staticmethod
     def save_display_mode(minimized):
@@ -1687,7 +1956,7 @@ class UsageTrayApp:
         if self.account_panel.is_showing():
             self.account_panel.hide()
         else:
-            self.account_panel.show_above(self.tk_root, *self.build_account_panel_data())
+            self.account_panel.show_above(self.floating_label.showing_window(), *self.build_account_panel_data())
 
     def update_account_button_and_panel(self):
         """Every second: the account button turns red / back when the selected account signs out / in, and the open
