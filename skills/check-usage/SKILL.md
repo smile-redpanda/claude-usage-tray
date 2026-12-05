@@ -6,7 +6,7 @@ description: Read the user's Claude plan usage (5-hour and weekly limits) from u
 # Check Claude plan usage
 
 The user's current Claude plan usage is saved by the usage tray app (the `claude-usage-tray` repository,
-`C:\ekk\repositories\claude-usage-tray`) to:
+`C:\ekk\repositories\projects\claude-usage-tray`) to:
 
 `C:\Users\USER\.claude\usage-watch.json`
 
@@ -49,7 +49,7 @@ The user's current Claude plan usage is saved by the usage tray app (the `claude
 
 ## If the file is missing or empty
 
-Say so plainly: it is written by the tray app (`C:\ekk\repositories\claude-usage-tray\tray_app.py`, started from
+Say so plainly: it is written by the tray app (`C:\ekk\repositories\projects\claude-usage-tray\tray_app.py`, started from
 the desktop shortcut "Claude Usage Tray"), so the app is probably not running. Don't guess numbers.
 
 Read-only: never edit or delete `usage-watch.json`; the tray app owns it.
