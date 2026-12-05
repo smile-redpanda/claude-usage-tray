@@ -25,6 +25,7 @@ import subprocess
 import threading
 import tkinter
 import tkinter.font
+import tkinter.messagebox
 import tkinter.simpledialog
 import urllib.error
 import urllib.request
@@ -49,6 +50,29 @@ DEFAULT_CLAUDE_CONFIG_FOLDER = Path.home() / ".claude"
 DEFAULT_ACCOUNT_NAME = "main"
 # The extra accounts added from the tray menu, and which account the display follows.
 TRAY_SETTINGS_FILE_PATH = Path.home() / ".claude" / "usage-tray-settings.json"
+# "Keep 5-hour window running" (tray menu, per account, saved as "keepWindowRunningAccounts" in the settings): once an
+# account's 5-hour window has ended, send it a tiny prompt so the next window starts right away. The reset is then
+# never more than 5 hours off when you come back from a break. Each prompt uses a little of the limit.
+KEEP_WINDOW_RUNNING_LOG_FILE_PATH = Path.home() / ".claude" / "usage-tray-keep-window-running.log"
+# Claude Code runs the prompt from this empty folder, so no project's CLAUDE.md is loaded with it.
+KEEP_WINDOW_RUNNING_WORKING_FOLDER = Path.home() / ".claude" / "keep-window-running"
+KEEP_WINDOW_RUNNING_COMMAND = [
+    "cmd.exe", "/c", "claude", "-p", "hi", "--model", "haiku", "--tools", "", "--strict-mcp-config",
+    "--no-session-persistence",
+]
+# Renew: "claude auth status" never renews the token (it only marks it expired). A prompt makes Claude Code renew it
+# first; asking for a model that doesn't exist stops it there, so nothing is sent and no 5-hour window starts.
+RENEW_LOGIN_COMMAND = [
+    "cmd.exe", "/c", "claude", "-p", "hi", "--model", "no-such-model-renew-only", "--tools", "",
+    "--strict-mcp-config", "--no-session-persistence",
+]
+KEEP_WINDOW_RUNNING_CHECK_SECONDS = 60
+# Wait this long after the reset time, so the prompt surely lands in a new window and not the ending one.
+KEEP_WINDOW_RUNNING_SECONDS_AFTER_RESET = 60
+# After a prompt (or a failed one), wait at least this long before trying that account again.
+KEEP_WINDOW_RUNNING_RETRY_MINUTES = 10
+# After a prompt, wait this long before fetching the account's usage, so the new window shows up in it.
+KEEP_WINDOW_RUNNING_SECONDS_BEFORE_FETCH = 60
 # Undocumented address that Claude Code itself uses for the /usage screen; Anthropic may change it.
 ANTHROPIC_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 # Every 5 minutes: asking every minute got the app rate limited (HTTP 429) for hours. The display still redraws every
@@ -90,6 +114,9 @@ MINI_CLOCK_BEZEL_COLORS = ("#d0d0d0", "#5a5a5a")
 MINI_CLOCK_CROWN_COLORS = ("#7c7c7c", "#4e4e4e")
 MINI_CLOCK_CROWN_RIDGE_COLOR = "#3a3a3a"  # the grip lines across the crown
 MINI_CLOCK_FACE_COLORS = ("#30302f", "#141414")  # middle, edge
+# The usage history graph's expected (even-pace) line, in the time-left blue, and the dark blue area under it: the
+# part of the area above the columns shows how far usage is running ahead of the pace.
+HISTORY_GRAPH_EXPECTED_AREA_COLOR = "#1f3550"  # the time-left blue, darkened onto the graph background
 MINI_CLOCK_GRAPH_HOVER_DELAY_MS = 500  # how long the pointer rests on the mini clock before the history graph shows
 MINI_CLOCK_SUPERSAMPLE = 4  # drawn this many times larger and shrunk, so the edges are smooth
 # The crown, like a watch's: a band that follows the dial's edge at this angle (90 = 3 o'clock), this long, reaching
@@ -107,7 +134,16 @@ MINI_CLOCK_SUB_DIAL_RADIUS = 0.27
 MINI_CLOCK_SUB_DIAL_COLOR = "#1b1b1b"  # a little darker than the face
 MINI_CLOCK_NAME_SIZE = 0.19
 MINI_CLOCK_NAME_LETTER_SPACING = 0.04
+# A small alarm bell on the face at 9 o'clock: "Keep 5-hour window running" for the selected account. Click it to
+# switch that on or off; green when on, gray when off. Distance from the middle and size in fractions of the radius.
+MINI_CLOCK_BELL_DISTANCE = 0.45
+MINI_CLOCK_BELL_SIZE = 0.2
+MINI_CLOCK_BELL_ON_COLOR = "#7ee2a0"  # the usage needle's green
+MINI_CLOCK_BELL_OFF_COLOR = "#5e5e5e"
 MINI_CLOCK_USAGE_NEEDLE_COLOR = "#7ee2a0"  # the short needle (5-hour window): always this color
+# A thin third needle on the 5-hour dial per other (not selected) account whose 5-hour window is still running: its
+# time left, from its last line in usage-history.jsonl (a window's reset time never moves until it resets).
+MINI_CLOCK_OTHER_ACCOUNT_NEEDLE_COLOR = TIME_LEFT_COLOR  # the same blue as the time needle, but a hairline
 DRAG_HANDLE_COLOR ="#5a5a5a"  # the grip of dots at the label's left end
 DRAG_HANDLE_HOVER_COLOR = "#cccccc"
 ALERT_TEXT_COLOR ="#ffb347"  # orange: a problem shown in the account panel
@@ -160,6 +196,34 @@ def list_claude_accounts():
         "folder": str(DEFAULT_CLAUDE_CONFIG_FOLDER),
     }
     return [default_account] + tray_settings.get("extraAccounts", [])
+
+
+def claude_environment_for(account):
+    """Environment for running Claude Code as that account: CLAUDE_CONFIG_DIR points at its folder (none for the
+    default login)."""
+    claude_environment = dict(os.environ)
+    claude_environment.pop("CLAUDE_CONFIG_DIR", None)
+    if Path(account["folder"]) != DEFAULT_CLAUDE_CONFIG_FOLDER:
+        claude_environment["CLAUDE_CONFIG_DIR"] = account["folder"]
+    return claude_environment
+
+
+def latest_history_entry_of(all_history_entries, claude_config_folder):
+    return next(
+        (
+            history_entry for history_entry in reversed(all_history_entries)
+            if Path(history_entry.get("accountFolder") or DEFAULT_CLAUDE_CONFIG_FOLDER) == Path(claude_config_folder)
+        ),
+        None,
+    )
+
+
+def write_keep_window_running_log(message):
+    try:
+        with KEEP_WINDOW_RUNNING_LOG_FILE_PATH.open("a", encoding="utf-8") as log_file:
+            log_file.write(f"{datetime.now().isoformat(timespec='seconds')}  {message}\n")
+    except OSError:
+        pass
 
 
 def read_account_email(claude_config_folder):
@@ -580,6 +644,63 @@ class UsageHistoryGraph:
             history_entry for history_entry in history_entries
             if history_entry["atTime"] >= graph_start_utc - timedelta(minutes=10)
         ]
+        # Where each 5-hour window ended (its reset time), so the two windows can be told apart, with how many fetches
+        # reported it.
+        fetch_count_by_reset_time = {}
+        for history_entry in graph_entries:
+            if history_entry.get("fiveHourResetsAt"):
+                reset_time_utc = datetime.fromisoformat(history_entry["fiveHourResetsAt"].replace("Z", "+00:00"))
+                reset_time_utc = (reset_time_utc + timedelta(seconds=30)).replace(second=0, microsecond=0)
+                fetch_count_by_reset_time[reset_time_utc] = fetch_count_by_reset_time.get(reset_time_utc, 0) + 1
+        window_length = timedelta(minutes=FIVE_HOUR_WINDOW_MINUTES)
+        # Real windows never overlap, but a fetch right at a reset can report an odd reset time (seen: 18:49 said
+        # 22:10 while the window ended at 18:50). Of two overlapping windows keep the one more fetches reported.
+        reset_times_utc = set()
+        for reset_time_utc in sorted(fetch_count_by_reset_time):
+            overlapping = [
+                kept_reset_utc for kept_reset_utc in reset_times_utc
+                if abs(reset_time_utc - kept_reset_utc) < window_length - timedelta(minutes=1)
+            ]
+            if all(fetch_count_by_reset_time[reset_time_utc] > fetch_count_by_reset_time[kept] for kept in overlapping):
+                reset_times_utc.difference_update(overlapping)
+                reset_times_utc.add(reset_time_utc)
+
+        def expected_percent_left(reset_time_utc, time_utc):
+            """An even pace: 100% left when the window starts, 0% at its reset."""
+            return max(0.0, min(100.0, 100 * (reset_time_utc - time_utc) / window_length))
+
+        # Under the columns: the dark blue area below each window's expected line, drawn up to now. Where it shows
+        # above a column, usage is running ahead of an even pace.
+        for reset_time_utc in reset_times_utc:
+            area_start_utc = max(reset_time_utc - window_length, graph_start_utc)
+            area_end_utc = min(reset_time_utc, now_utc)
+            if area_start_utc < area_end_utc:
+                canvas.create_polygon(
+                    x_for_time(area_start_utc), y_for_percent_left(expected_percent_left(reset_time_utc, area_start_utc)),
+                    x_for_time(area_end_utc), y_for_percent_left(expected_percent_left(reset_time_utc, area_end_utc)),
+                    x_for_time(area_end_utc), plot_bottom, x_for_time(area_start_utc), plot_bottom,
+                    fill=HISTORY_GRAPH_EXPECTED_AREA_COLOR, width=0,
+                )
+        # Behind the columns: the expected line per window, an even pace from 100% left when it starts to 0% at its
+        # reset, drawn up to now. Columns cover it where they have more left than the pace; where it shows, usage is
+        # running ahead.
+        for reset_time_utc in reset_times_utc:
+            line_start_utc = max(reset_time_utc - window_length, graph_start_utc)
+            line_end_utc = min(reset_time_utc, now_utc)
+            if line_start_utc >= line_end_utc:
+                continue
+            canvas.create_line(
+                *(
+                    coordinate
+                    for line_time_utc in (line_start_utc, line_end_utc)
+                    for coordinate in (
+                        x_for_time(line_time_utc),
+                        y_for_percent_left(expected_percent_left(reset_time_utc, line_time_utc)),
+                    )
+                ),
+                fill=TIME_LEFT_COLOR, width=max(1, round(1.5 * scale)),
+            )
+
         # One column per fetch, from its time to the next fetch (at most 10 minutes: a longer gap means the app or
         # computer was off, and stays empty).
         for entry_number, history_entry in enumerate(graph_entries):
@@ -596,17 +717,10 @@ class UsageHistoryGraph:
                 column_left, y_for_percent_left(100 - percent_used), column_right, plot_bottom,
                 fill=pick_usage_bar_color_for_percent(percent_used), width=0,
             )
-        # Where each 5-hour window ended (its reset time), so the two windows can be told apart.
-        reset_times_utc = set()
-        for history_entry in graph_entries:
-            if history_entry.get("fiveHourResetsAt"):
-                reset_time_utc = datetime.fromisoformat(history_entry["fiveHourResetsAt"].replace("Z", "+00:00"))
-                reset_times_utc.add((reset_time_utc + timedelta(seconds=30)).replace(second=0, microsecond=0))
         for reset_time_utc in reset_times_utc:
             if graph_start_utc <= reset_time_utc <= now_utc:
                 reset_x = x_for_time(reset_time_utc)
                 canvas.create_line(reset_x, plot_top, reset_x, plot_bottom, fill=TIME_LEFT_COLOR, dash=(3, 2))
-
         if not any(history_entry.get("fiveHourPercentUsed") is not None for history_entry in graph_entries):
             canvas.create_text(
                 (plot_left + plot_right) / 2, (plot_top + plot_bottom) / 2,
@@ -618,9 +732,10 @@ class AccountPanel:
     """The popup the account button opens, above the label: one row per account ("● FIN  fin@…  [Log out]"), click a
     row to select it; "Log in" / "Log out" per account; × or Esc closes it."""
 
-    def __init__(self, tk_root, on_select_account, on_login, on_logout, on_renew):
+    def __init__(self, tk_root, on_select_account, on_login, on_logout, on_renew, on_relogin_all):
         self.tk_root = tk_root
         self.on_renew = on_renew
+        self.on_relogin_all = on_relogin_all
         self.on_select_account = on_select_account
         self.on_login = on_login
         self.on_logout = on_logout
@@ -658,7 +773,8 @@ class AccountPanel:
             self.rebuild(account_rows, alert_texts)
 
     def rebuild(self, account_rows, alert_texts=()):
-        """account_rows: [{"name", "email", "loginState" ("in" / "expired" / "out"), "isSelected",
+        """account_rows: [{"name", "email", "loginState" ("in" / "expired" / "renewing" / "renewFailed" / "out"),
+        "isSelected",
         "usageText", "usageColor"}]; alert_texts: problems to show under the rows in orange, e.g. two accounts
         showing the same usage."""
         self.shown_account_rows = (account_rows, list(alert_texts))
@@ -693,7 +809,10 @@ class AccountPanel:
                 ),
                 tkinter.Label(
                     self.content_frame,
-                    text={"in": account_row["email"] or "?", "expired": "login expired"}.get(
+                    text={
+                        "in": account_row["email"] or "?", "expired": "login expired", "renewing": "renewing…",
+                        "renewFailed": "can't renew: log in again",
+                    }.get(
                         account_row["loginState"], "signed out"
                     ),
                     font=("Segoe UI", 8), foreground="#999999" if is_logged_in else name_color,
@@ -716,6 +835,8 @@ class AccountPanel:
             elif account_row["loginState"] == "expired":
                 # Only the short-lived token ran out: Claude Code renews it from the saved login, no browser needed.
                 action_text, action_color, action = "Renew", LOGIN_BUTTON_COLOR, self.on_renew
+            elif account_row["loginState"] == "renewing":
+                action_text, action_color, action = "…", ACCOUNT_BUTTON_COLOR, lambda account_name: None
             else:
                 action_text, action_color, action = "Log in", LOGIN_BUTTON_COLOR, self.on_login
             action_button = tkinter.Label(
@@ -734,6 +855,27 @@ class AccountPanel:
                 anchor="w", justify="left", padx=6, pady=2,
             ).grid(row=len(account_rows) + 1 + alert_number, column=0, columnspan=5, sticky="we", pady=(4, 0))
 
+        # Log every account out, then log each in again one by one (asks first).
+        relogin_all_button = tkinter.Label(
+            self.content_frame, text="Log out all & log in again", font=("Segoe UI", 8, "bold"), foreground="white",
+            background=ACCOUNT_BUTTON_COLOR, padx=8, cursor="hand2",
+        )
+        relogin_all_button.grid(
+            row=len(account_rows) + 1 + len(alert_texts), column=0, columnspan=5, sticky="e", pady=(6, 0)
+        )
+        relogin_all_button.bind("<Button-1>", lambda event: self.confirm_relogin_all())
+
+    def confirm_relogin_all(self):
+        # OK / Cancel with Cancel as the default: Enter or Esc never logs anything out by accident.
+        if tkinter.messagebox.askokcancel(
+            "Log out all accounts",
+            "Log out of every account, then log in to each one again?\n\n"
+            "A console window walks you through it, one account at a time.",
+            parent=self.popup_window, default=tkinter.messagebox.CANCEL, icon=tkinter.messagebox.WARNING,
+        ):
+            self.hide()
+            self.on_relogin_all()
+
 
 def mini_clock_crown_width(size_pixels):
     """How much wider than tall the mini clock is: the room on its right for the crown sticking out at 3 o'clock."""
@@ -743,11 +885,13 @@ def mini_clock_crown_width(size_pixels):
 def mini_clock_spot_at(size_pixels, x, y):
     """Which clickable spot a point in the mini clock (in pixels) is on: "crown" (back to the full label), "sub_dial"
     (swaps the big dial and the sub-dial: 5-hour window <-> week), "name" (the account name on the face: the account
-    panel), or None."""
+    panel), "bell" (keep the 5-hour window running, on / off), or None."""
     (crown_x, crown_y), radius = mini_clock_crown_center(size_pixels)
     if math.hypot(x - crown_x, y - crown_y) <= radius * 0.24:
         return "crown"
     dial_center = size_pixels / 2
+    if math.hypot(x - (dial_center - radius * MINI_CLOCK_BELL_DISTANCE), y - dial_center) <= radius * 0.15:
+        return "bell"
     if math.hypot(x - dial_center, y - (dial_center + radius * MINI_CLOCK_SUB_DIAL_DISTANCE)) <= (
         radius * MINI_CLOCK_SUB_DIAL_RADIUS
     ):
@@ -909,14 +1053,17 @@ def mini_clock_needle_colors(clock_mode):
 
 def draw_mini_clock_image(
     size_pixels, time_left_fraction, usage_left_fraction, account_name, account_name_color, clock_mode="5h",
-    other_time_left_fraction=None, other_usage_left_fraction=None,
+    other_time_left_fraction=None, other_usage_left_fraction=None, other_account_time_left_fractions=(),
+    bell_is_on=False,
 ):
     """The minimized display: a round clock face whose full circle is the 5-hour window (clock_mode "5h": hour and
     10-minute ticks) or the week ("week": day and 6-hour ticks). The long needle points at the time left (a faint track
     follows it from 12 o'clock), the short one at the usage left (a full turn = 100%). A small sub-dial at 6 o'clock shows the other window with
-    other_time_left_fraction / other_usage_left_fraction (its needle colors say which). Made to look like a stopwatch: a metal
+    other_time_left_fraction / other_usage_left_fraction (its needle colors say which). Whichever dial shows the 5-hour
+window also gets a thin lavender needle per other_account_time_left_fractions (the other accounts' time left). Made to look like a stopwatch: a metal
     case and bezel lit from above, a crown at 3 o'clock and a hub over the needles; the account name
-    sits on the face above the middle like a watch brand. Drawn 4x larger and shrunk, so the edges are smooth. The
+    sits on the face above the middle like a watch brand; a small alarm bell at 9 o'clock is green when bell_is_on
+    (keep the 5-hour window running), else gray. Drawn 4x larger and shrunk, so the edges are smooth. The
     image is mini_clock_crown_width(size_pixels) wider than tall. Returns an RGBA image (transparent outside the
     shape)."""
     geometry = MiniClockGeometry(size_pixels)
@@ -943,6 +1090,21 @@ def draw_mini_clock_image(
         )
         drawing.ellipse(
             (tip_x - tip_width / 2, tip_y - tip_width / 2, tip_x + tip_width / 2, tip_y + tip_width / 2), fill=color
+        )
+
+    def draw_other_account_needle(middle, fraction, length, ring_distance, ring_radius, width):
+        """Another account's time left, like a stopwatch's seconds hand: a hairline that reaches past the main time
+        needle's tip, with a hollow counterweight ring on the tail side, so it still shows when it lies right on
+        top of the main needle (drawn over the main needles)."""
+        middle_x, middle_y = middle
+        draw_needle(middle, fraction, length, ring_distance - ring_radius, width, width,
+                    MINI_CLOCK_OTHER_ACCOUNT_NEEDLE_COLOR)
+        angle = max(0.0, min(1.0, fraction)) * 2 * math.pi
+        ring_x = middle_x - math.sin(angle) * ring_distance
+        ring_y = middle_y + math.cos(angle) * ring_distance
+        drawing.ellipse(
+            (ring_x - ring_radius, ring_y - ring_radius, ring_x + ring_radius, ring_y + ring_radius),
+            outline=MINI_CLOCK_OTHER_ACCOUNT_NEEDLE_COLOR, width=round(1.3 * supersample),
         )
 
     def font_of(size, file_name="seguisb.ttf"):
@@ -976,6 +1138,12 @@ def draw_mini_clock_image(
             (sub_x, sub_y), other_time_left_fraction, sub_radius * 0.82, 0, 1.5 * supersample, 1 * supersample,
             other_time_color,
         )
+    if other_mode == "5h":
+        for other_account_fraction in other_account_time_left_fractions:
+            draw_other_account_needle(
+                (sub_x, sub_y), other_account_fraction, sub_radius * 0.95, sub_radius * 0.55, sub_radius * 0.2,
+                0.8 * supersample,
+            )
     drawing.ellipse(
         (sub_x - 1.5 * supersample, sub_y - 1.5 * supersample, sub_x + 1.5 * supersample, sub_y + 1.5 * supersample),
         fill=WEEKLY_LEFT_FULL_DAY_COLOR,
@@ -994,6 +1162,40 @@ def draw_mini_clock_image(
             )
             letter_x += letter_width + letter_spacing
 
+    # The alarm bell (under the needles): a dome on a flared body, a rim, a knob on top and a clapper below.
+    bell_color = MINI_CLOCK_BELL_ON_COLOR if bell_is_on else MINI_CLOCK_BELL_OFF_COLOR
+    bell_x, bell_y = center_x - radius * MINI_CLOCK_BELL_DISTANCE, center_y
+    bell_half = radius * MINI_CLOCK_BELL_SIZE / 2
+    dome_half_width = bell_half * 0.55
+    dome_top = bell_y - bell_half * 0.8
+    dome_middle = dome_top + dome_half_width
+    rim_y = bell_y + bell_half * 0.5
+    drawing.pieslice(
+        (bell_x - dome_half_width, dome_top, bell_x + dome_half_width, dome_top + 2 * dome_half_width), 180, 360,
+        fill=bell_color,
+    )
+    drawing.polygon(
+        [(bell_x - dome_half_width, dome_middle), (bell_x + dome_half_width, dome_middle),
+         (bell_x + bell_half * 0.85, rim_y), (bell_x - bell_half * 0.85, rim_y)],
+        fill=bell_color,
+    )
+    rim_half_height = bell_half * 0.1
+    drawing.rounded_rectangle(
+        (bell_x - bell_half, rim_y - rim_half_height, bell_x + bell_half, rim_y + rim_half_height),
+        radius=rim_half_height, fill=bell_color,
+    )
+    knob_radius = bell_half * 0.13
+    drawing.ellipse(
+        (bell_x - knob_radius, dome_top - 1.6 * knob_radius, bell_x + knob_radius, dome_top + 0.4 * knob_radius),
+        fill=bell_color,
+    )
+    clapper_radius = bell_half * 0.2
+    clapper_y = rim_y + rim_half_height + clapper_radius * 0.9
+    drawing.ellipse(
+        (bell_x - clapper_radius, clapper_y - clapper_radius, bell_x + clapper_radius, clapper_y + clapper_radius),
+        fill=bell_color,
+    )
+
     middle = (center_x, center_y)
     if usage_left_fraction is not None:
         draw_needle(
@@ -1005,6 +1207,11 @@ def draw_mini_clock_image(
             middle, time_left_fraction, radius * 0.8, radius * 0.14, 3.5 * supersample, 1.5 * supersample,
             time_needle_color,
         )
+    if clock_mode == "5h":
+        for other_account_fraction in other_account_time_left_fractions:
+            draw_other_account_needle(
+                middle, other_account_fraction, radius * 0.88, radius * 0.25, radius * 0.07, 0.9 * supersample,
+            )
     # The hub over the needles' middle: Claude orange with a dark dot.
     drawing.ellipse(geometry.circle_box(radius * 0.075), fill=WEEKLY_LEFT_FULL_DAY_COLOR)
     drawing.ellipse(geometry.circle_box(radius * 0.03), fill="#1a1a1a")
@@ -1014,15 +1221,16 @@ def draw_mini_clock_image(
 
 class MiniClock:
     """The minimized display: a round borderless always-on-top window showing draw_mini_clock_image. Drag it from
-    anywhere; a click without dragging calls on_name_click on the account name, on_sub_dial_click on the sub-dial, else on_click (back
-    to the full label)."""
+    anywhere; a click without dragging calls on_name_click on the account name, on_sub_dial_click on the sub-dial,
+    on_bell_click on the alarm bell, else on_click (back to the full label)."""
 
     # The color Windows makes see-through, so only the round face shows. Nearly black, so the smoothed edge pixels
     # (a mix of the face and this color) still look like part of the dark rim.
     TRANSPARENT_COLOR = "#010101"
 
-    def __init__(self, tk_root, on_click, on_name_click, on_sub_dial_click, on_right_click, on_moved):
+    def __init__(self, tk_root, on_click, on_name_click, on_sub_dial_click, on_bell_click, on_right_click, on_moved):
         self.on_click = on_click
+        self.on_bell_click = on_bell_click
         self.on_sub_dial_click = on_sub_dial_click
         self.on_name_click = on_name_click
         self.on_moved = on_moved
@@ -1053,19 +1261,21 @@ class MiniClock:
 
     def draw(
         self, time_left_fraction, usage_left_fraction, account_name, account_name_color, clock_mode="5h",
-        other_time_left_fraction=None, other_usage_left_fraction=None,
+        other_time_left_fraction=None, other_usage_left_fraction=None, other_account_time_left_fractions=(),
+        bell_is_on=False,
     ):
         fractions = (time_left_fraction, usage_left_fraction, other_time_left_fraction, other_usage_left_fraction)
         drawing_inputs = (
             *(None if fraction is None else round(fraction, 3) for fraction in fractions),
-            account_name, account_name_color, clock_mode,
+            tuple(round(fraction, 3) for fraction in other_account_time_left_fractions),
+            account_name, account_name_color, clock_mode, bell_is_on,
         )
         if drawing_inputs == self.shown_drawing_inputs:
             return
         self.shown_drawing_inputs = drawing_inputs
         clock_image = draw_mini_clock_image(
             self.size_pixels, time_left_fraction, usage_left_fraction, account_name, account_name_color, clock_mode,
-            other_time_left_fraction, other_usage_left_fraction,
+            other_time_left_fraction, other_usage_left_fraction, other_account_time_left_fractions, bell_is_on,
         )
         # Flatten onto the see-through color (fully transparent pixels become see-through).
         flattened_image = Image.new("RGBA", clock_image.size, self.TRANSPARENT_COLOR)
@@ -1074,7 +1284,7 @@ class MiniClock:
         self.canvas.itemconfigure(self.canvas_image, image=self.photo_image)
 
     def show_cursor_for_spot(self, event):
-        """A hand over the clickable spots (the crown, the sub-dial, the name); the move cursor elsewhere."""
+        """A hand over the clickable spots (the crown, the sub-dial, the name, the bell); the move cursor elsewhere."""
         cursor = "hand2" if mini_clock_spot_at(self.size_pixels, event.x, event.y) else "fleur"
         if self.canvas.cget("cursor") != cursor:
             self.canvas.configure(cursor=cursor)
@@ -1106,6 +1316,8 @@ class MiniClock:
                 self.on_name_click()
             elif spot == "sub_dial":
                 self.on_sub_dial_click()
+            elif spot == "bell":
+                self.on_bell_click()
             else:
                 self.on_click()
 
@@ -1116,7 +1328,7 @@ class FloatingUsageLabel:
 
     def __init__(
         self, tk_root, on_quit_requested, on_login_requested, on_account_button_clicked, read_graph_history_entries,
-        on_display_mode_changed=None, clock_mode="5h", on_clock_mode_changed=None,
+        on_display_mode_changed=None, clock_mode="5h", on_clock_mode_changed=None, on_bell_clicked=None,
     ):
         self.tk_root = tk_root
         self.read_graph_history_entries = read_graph_history_entries
@@ -1271,6 +1483,7 @@ class FloatingUsageLabel:
             on_click=self.switch_to_full_label,
             on_name_click=on_account_button_clicked,
             on_sub_dial_click=self.toggle_clock_mode,
+            on_bell_click=on_bell_clicked or (lambda: None),
             on_right_click=lambda event: right_click_menu.tk_popup(event.x_root, event.y_root),
             on_moved=self.note_moved_by_hand,
         )
@@ -1291,6 +1504,8 @@ class FloatingUsageLabel:
             "time_left_fraction": None, "usage_left_fraction": None,
             "week_time_left_fraction": None, "week_usage_left_fraction": None,
             "account_name": "", "account_name_color": ACCOUNT_BUTTON_TEXT_COLOR,
+            "other_account_time_left_fractions": (),
+            "bell_is_on": False,
         }
         for time_widget in (self.time_left_text, self.time_of_last_drop_text):
             for clickable_part in (time_widget, self.text_slot_frames[time_widget], *time_widget.part_labels):
@@ -1353,7 +1568,19 @@ class FloatingUsageLabel:
             account_name_color=self.clock_inputs["account_name_color"],
             clock_mode=self.clock_mode,
             other_time_left_fraction=other_time_left, other_usage_left_fraction=other_usage_left,
+            other_account_time_left_fractions=self.clock_inputs["other_account_time_left_fractions"],
+            bell_is_on=self.clock_inputs["bell_is_on"],
         )
+
+    def show_other_account_times(self, time_left_fractions):
+        """The other accounts' 5-hour time left (fractions of the window), for the clock's lavender needles."""
+        self.clock_inputs["other_account_time_left_fractions"] = tuple(time_left_fractions)
+        self.redraw_mini_clock()
+
+    def show_keep_window_running(self, is_on):
+        """Whether the selected account's 5-hour window is kept running: the clock's bell is green when on."""
+        self.clock_inputs["bell_is_on"] = bool(is_on)
+        self.redraw_mini_clock()
 
     def toggle_clock_mode(self):
         self.clock_mode = "5h" if self.clock_mode == "week" else "week"
@@ -1362,8 +1589,8 @@ class FloatingUsageLabel:
             self.on_clock_mode_changed(self.clock_mode)
 
     def is_pointer_on_clock_knob(self, x, y):
-        """On the crown or the sub-dial: the buttons, where the history graph stays away."""
-        return mini_clock_spot_at(self.mini_clock.size_pixels, x, y) in ("crown", "sub_dial")
+        """On the crown, the sub-dial or the bell: the buttons, where the history graph stays away."""
+        return mini_clock_spot_at(self.mini_clock.size_pixels, x, y) in ("crown", "sub_dial", "bell")
 
     def on_pointer_over_clock(self, event):
         if self.is_pointer_on_clock_knob(event.x, event.y):
@@ -1596,12 +1823,22 @@ class UsageTrayApp:
         self.last_fetch_error_text = None
         # True while the last fetch failed because of the login; shows the "Log in" button and tray menu item.
         self.login_is_needed = False
+        # Renew: account names being renewed right now, and per account folder the credentials file's change time
+        # when its renew failed (the saved login itself was turned down: only logging in again helps). A new login
+        # changes the file, which ends the failed state.
+        self.renewing_account_names = set()
+        self.renew_failed_credentials_times = {}
         self.claude_login_window_process = None
         self.fetch_now_event = threading.Event()
         # Which Claude account the display follows (picked in the tray menu → Account).
         self.selected_account = self.find_account(read_tray_settings().get("selectedAccountName"))
         self.account_changed_event = threading.Event()
         self.add_account_requested_event = threading.Event()
+        self.relogin_all_requested_event = threading.Event()  # tray menu -> "Log out all & log in again…"
+        # Keep 5-hour window running: wakes its thread early when an account is switched on, and when each account
+        # was last sent a prompt (so a prompt that didn't start a window isn't retried every minute).
+        self.keep_window_running_check_event = threading.Event()
+        self.last_window_start_attempt_by_account = {}
         # For the "(3%)" after the % left: what was shown last, and how much it dropped at its last change.
         self.previously_shown_percent_left = None
         self.last_drop_in_percent_left = None
@@ -1618,6 +1855,7 @@ class UsageTrayApp:
             on_display_mode_changed=self.save_display_mode,
             clock_mode="week" if read_tray_settings().get("clockMode") == "week" else "5h",
             on_clock_mode_changed=self.save_clock_mode,
+            on_bell_clicked=lambda: self.toggle_keep_window_running(self.selected_account["name"]),
         )
         # Start in the mode it was left in (full label or mini clock).
         if read_tray_settings().get("displayMode") == "mini":
@@ -1628,6 +1866,7 @@ class UsageTrayApp:
             on_login=lambda account_name: self.open_claude_auth_window(self.find_account(account_name), "login"),
             on_logout=lambda account_name: self.open_claude_auth_window(self.find_account(account_name), "logout"),
             on_renew=lambda account_name: self.renew_login(self.find_account(account_name)),
+            on_relogin_all=lambda: self.open_relogin_all_window(),
         )
         self.shown_account_button_state = None
         self.tray_icon = pystray.Icon(
@@ -1645,6 +1884,10 @@ class UsageTrayApp:
                     visible=lambda menu_item: self.login_is_needed,
                 ),
                 pystray.MenuItem("Account", pystray.Menu(self.build_account_menu_items)),
+                pystray.MenuItem("Log out all & log in again…", lambda: self.relogin_all_requested_event.set()),
+                pystray.MenuItem(
+                    "Keep 5-hour window running", pystray.Menu(self.build_keep_window_running_menu_items)
+                ),
                 pystray.MenuItem("Refresh now", lambda: self.fetch_now_event.set()),
                 pystray.MenuItem("Quit", lambda: self.quit()),
             ),
@@ -1729,9 +1972,35 @@ class UsageTrayApp:
         self.select_account(new_account)
         self.open_claude_login_window()
 
+    def other_account_time_left_fractions(self, now_utc):
+        """For each account but the selected one whose 5-hour window is still running: its time left as a fraction of
+        the window, from its last line in usage-history.jsonl. A window's reset time stays put until it resets, so this
+        holds without fetching that account; once it has passed, the next window starts only with that account's next
+        message, which this can't know, so it's left out."""
+        all_history_entries = read_usage_history()
+        fractions = []
+        for account in list_claude_accounts():
+            if account["name"] == self.selected_account["name"]:
+                continue
+            latest_history_entry = next(
+                (
+                    history_entry for history_entry in reversed(all_history_entries)
+                    if Path(history_entry.get("accountFolder") or DEFAULT_CLAUDE_CONFIG_FOLDER) == Path(account["folder"])
+                ),
+                None,
+            )
+            minutes_left = latest_history_entry and minutes_until(latest_history_entry.get("fiveHourResetsAt"), now_utc)
+            if minutes_left:
+                fractions.append(min(1.0, minutes_left / FIVE_HOUR_WINDOW_MINUTES))
+        return fractions
+
     def refresh(self):
         usage_snapshot = read_usage_snapshot()
         now_utc = datetime.now(timezone.utc)
+        self.floating_label.show_other_account_times(self.other_account_time_left_fractions(now_utc))
+        self.floating_label.show_keep_window_running(
+            self.selected_account["name"] in self.keep_window_running_account_names()
+        )
         # Right after switching accounts the saved numbers are still the other account's (files from before accounts
         # existed belong to the default one); wait for the fetch instead.
         if usage_snapshot is not None and Path(
@@ -1914,7 +2183,19 @@ class UsageTrayApp:
     def read_login_state(self, account):
         """"in": a login token that hasn't expired yet; "expired": the token (which lasts hours) ran out, or the
         server turned it down, but the saved login can still renew it; "out": signed out. Only the expiry times are
-        read: the tokens themselves are never read out or shown."""
+        read: the tokens themselves are never read out or shown. Also "renewing" while Renew runs, and "renewFailed"
+        when Renew couldn't renew it (log in again)."""
+        if account["name"] in self.renewing_account_names:
+            return "renewing"
+        credentials_file_path = Path(account["folder"]) / ".credentials.json"
+        if account["folder"] in self.renew_failed_credentials_times:
+            try:
+                credentials_time = credentials_file_path.stat().st_mtime
+            except OSError:
+                credentials_time = None
+            if credentials_time == self.renew_failed_credentials_times[account["folder"]]:
+                return "renewFailed"
+            del self.renew_failed_credentials_times[account["folder"]]  # logged in (or out) since
         try:
             claude_login = json.loads((Path(account["folder"]) / ".credentials.json").read_text(encoding="utf-8"))[
                 "claudeAiOauth"
@@ -1935,26 +2216,125 @@ class UsageTrayApp:
         return "expired" if can_renew else "out"
 
     def renew_login(self, account):
-        """Run "claude auth status" for that account, hidden: Claude Code then renews the expired token from the
-        saved login (it writes the new one to the credentials file itself). Then fetch again."""
-        renew_environment = dict(os.environ)
-        renew_environment.pop("CLAUDE_CONFIG_DIR", None)
-        if Path(account["folder"]) != DEFAULT_CLAUDE_CONFIG_FOLDER:
-            renew_environment["CLAUDE_CONFIG_DIR"] = account["folder"]
+        """Have Claude Code renew that account's expired token from the saved login, hidden (`RENEW_LOGIN_COMMAND`;
+        it writes the new token to the credentials file itself), then fetch again. If the token is still expired
+        afterwards the saved login was turned down: the row then says so and offers "Log in"."""
+        if account["name"] in self.renewing_account_names:
+            return
+        self.renewing_account_names.add(account["name"])
+        credentials_file_path = Path(account["folder"]) / ".credentials.json"
 
         def renew_then_fetch():
             try:
+                KEEP_WINDOW_RUNNING_WORKING_FOLDER.mkdir(parents=True, exist_ok=True)
                 subprocess.run(
-                    ["cmd.exe", "/c", "claude auth status"], env=renew_environment, capture_output=True,
-                    timeout=60, creationflags=subprocess.CREATE_NO_WINDOW,
+                    RENEW_LOGIN_COMMAND, env=claude_environment_for(account), cwd=KEEP_WINDOW_RUNNING_WORKING_FOLDER,
+                    capture_output=True, timeout=90, creationflags=subprocess.CREATE_NO_WINDOW,
                 )
             except (OSError, subprocess.TimeoutExpired):
                 pass
-            if account["name"] == self.selected_account["name"]:
-                self.login_is_needed = False
-                self.fetch_now_event.set()
+            finally:
+                self.renewing_account_names.discard(account["name"])
+            if self.read_login_state(account) == "in":
+                if account["name"] == self.selected_account["name"]:
+                    self.login_is_needed = False
+                    self.fetch_now_event.set()
+                return
+            try:
+                self.renew_failed_credentials_times[account["folder"]] = credentials_file_path.stat().st_mtime
+            except OSError:
+                pass
+            self.tray_icon.notify(
+                f"{account['name'].upper()}: the saved login can't be renewed. Log in again.", "Claude usage"
+            )
 
         threading.Thread(target=renew_then_fetch, daemon=True).start()
+
+    @staticmethod
+    def keep_window_running_account_names():
+        return read_tray_settings().get("keepWindowRunningAccounts", [])
+
+    def build_keep_window_running_menu_items(self):
+        """Tray menu -> Keep 5-hour window running: a check mark per account (re-read each time the menu opens)."""
+        def make_keep_window_running_menu_item(account):
+            # A function per account, because pystray refuses click handlers with extra (default) arguments.
+            return pystray.MenuItem(
+                account["name"].upper(),
+                lambda: self.toggle_keep_window_running(account["name"]),
+                checked=lambda menu_item: account["name"] in self.keep_window_running_account_names(),
+            )
+
+        for account in list_claude_accounts():
+            yield make_keep_window_running_menu_item(account)
+
+    def toggle_keep_window_running(self, account_name):
+        tray_settings = read_tray_settings()
+        account_names = tray_settings.get("keepWindowRunningAccounts", [])
+        if account_name in account_names:
+            account_names.remove(account_name)
+            write_keep_window_running_log(f"{account_name}: switched off")
+        else:
+            account_names.append(account_name)
+            write_keep_window_running_log(f"{account_name}: switched on")
+            self.last_window_start_attempt_by_account.pop(account_name, None)  # check it right away
+        tray_settings["keepWindowRunningAccounts"] = account_names
+        save_tray_settings(tray_settings)
+        self.keep_window_running_check_event.set()
+        self.refresh_requested_event.set()  # recolor the clock's bell
+
+    def keep_windows_running_forever(self):
+        """Background thread: every KEEP_WINDOW_RUNNING_CHECK_SECONDS, start a new 5-hour window for each account
+        switched on whose window has ended."""
+        while not self.stop_event.is_set():
+            for account in list_claude_accounts():
+                if account["name"] in self.keep_window_running_account_names():
+                    try:
+                        self.start_five_hour_window_if_ended(account)
+                    except Exception as unexpected_error:  # keep the thread alive whatever happens
+                        write_keep_window_running_log(f"{account['name']}: unexpected error: {unexpected_error}")
+            self.keep_window_running_check_event.wait(KEEP_WINDOW_RUNNING_CHECK_SECONDS)
+            self.keep_window_running_check_event.clear()
+
+    def start_five_hour_window_if_ended(self, account):
+        """If the account's 5-hour window has ended (its last known reset time has passed, or it has none), send
+        Claude Code a tiny prompt as that account, which starts the next window; then fetch its usage so the new reset
+        time is known."""
+        now_utc = datetime.now(timezone.utc)
+        last_attempt_utc = self.last_window_start_attempt_by_account.get(account["name"])
+        if last_attempt_utc and now_utc - last_attempt_utc < timedelta(minutes=KEEP_WINDOW_RUNNING_RETRY_MINUTES):
+            return
+        if self.read_login_state(account) in ("out", "renewFailed", "renewing"):
+            return  # signed out: Claude Code can't send anything (an expired token it renews by itself)
+        latest_history_entry = latest_history_entry_of(read_usage_history(), account["folder"])
+        reset_time_text = latest_history_entry and latest_history_entry.get("fiveHourResetsAt")
+        if reset_time_text:
+            reset_time_utc = datetime.fromisoformat(reset_time_text.replace("Z", "+00:00"))
+            if now_utc < reset_time_utc + timedelta(seconds=KEEP_WINDOW_RUNNING_SECONDS_AFTER_RESET):
+                return  # the window is still running
+        self.last_window_start_attempt_by_account[account["name"]] = now_utc
+        KEEP_WINDOW_RUNNING_WORKING_FOLDER.mkdir(parents=True, exist_ok=True)
+        try:
+            prompt_run = subprocess.run(
+                KEEP_WINDOW_RUNNING_COMMAND, env=claude_environment_for(account), cwd=KEEP_WINDOW_RUNNING_WORKING_FOLDER,
+                capture_output=True, timeout=180, creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        except (OSError, subprocess.TimeoutExpired) as run_error:
+            write_keep_window_running_log(f"{account['name']}: prompt failed: {run_error}")
+            return
+        if prompt_run.returncode != 0:
+            write_keep_window_running_log(f"{account['name']}: prompt failed with exit code {prompt_run.returncode}")
+            return
+        write_keep_window_running_log(f"{account['name']}: prompt sent, new 5-hour window started")
+        # The usage server takes a moment to count the prompt: fetched right away it still showed no window.
+        if self.stop_event.wait(KEEP_WINDOW_RUNNING_SECONDS_BEFORE_FETCH):
+            return
+        if account["name"] == self.selected_account["name"]:
+            self.fetch_now_event.set()  # the usage thread fetches it (and saves it for the display)
+            return
+        try:
+            append_usage_history(fetch_live_usage_snapshot(account["folder"]))
+        except (UsageFetchError, OSError) as fetch_error:
+            write_keep_window_running_log(f"{account['name']}: fetching the new reset time failed: {fetch_error}")
 
     @staticmethod
     def describe_five_hour_window(latest_history_entry, now_utc):
@@ -2080,6 +2460,69 @@ class UsageTrayApp:
             target=fetch_again_when_login_window_closes, args=(self.claude_login_window_process,), daemon=True
         ).start()
 
+    def open_relogin_all_window(self):
+        """Open one console window that runs "claude auth logout" for every account, then "claude auth login" for each
+        one in turn, pausing before each login so you can make sure the browser is signed in to claude.ai as that
+        account's email (the login takes whichever account the browser is signed in to: that's how two accounts end
+        up sharing one login)."""
+        if self.claude_login_window_process and self.claude_login_window_process.poll() is None:
+            return  # a login window is already open
+        accounts = list_claude_accounts()
+        # Read the emails before logging out: they say which login belongs where.
+        expected_emails = {account["name"]: read_account_email(account["folder"]) for account in accounts}
+
+        def safe_for_echo(text):
+            return re.sub(r"[%^&|<>\"]", "", str(text or ""))
+
+        def set_config_folder_line(account):
+            if Path(account["folder"]) == DEFAULT_CLAUDE_CONFIG_FOLDER:
+                return 'set "CLAUDE_CONFIG_DIR="'
+            return f'set "CLAUDE_CONFIG_DIR={account["folder"]}"'
+
+        script_lines = ["@echo off", "title Claude: log out all accounts, then log in again"]
+        for account in accounts:
+            script_lines += [
+                f"echo Logging out {safe_for_echo(account['name'].upper())}...",
+                set_config_folder_line(account),
+                "call claude auth logout",
+            ]
+        script_lines += [
+            "echo.",
+            "echo All accounts are logged out. Now log in to each one again.",
+            "echo The login takes whichever claude.ai account the browser is signed in to.",
+        ]
+        for account in accounts:
+            email = expected_emails[account["name"]]
+            script_lines += [
+                "echo.",
+                "echo ============================================================",
+                f"echo Next: {safe_for_echo(account['name'].upper())}"
+                + (f"  ({safe_for_echo(email)})" if email else ""),
+                "echo In the browser, make sure claude.ai is signed in as that account",
+                "echo (sign out of claude.ai there first if it isn't), then",
+                "pause",
+                set_config_folder_line(account),
+                "call claude auth login",
+            ]
+        script_lines += ["echo.", "echo Done. Check the emails in the tray's account panel.", "timeout /t 15"]
+        script_file_path = Path.home() / ".claude" / "usage-tray-relogin-all.cmd"
+        script_file_path.write_text("\r\n".join(script_lines) + "\r\n", encoding="utf-8", newline="")
+
+        login_environment = dict(os.environ)
+        login_environment.pop("CLAUDE_CONFIG_DIR", None)
+        self.claude_login_window_process = subprocess.Popen(
+            ["cmd.exe", "/c", str(script_file_path)], creationflags=subprocess.CREATE_NEW_CONSOLE,
+            env=login_environment,
+        )
+
+        def fetch_again_when_window_closes(login_window_process):
+            login_window_process.wait()
+            self.fetch_now_event.set()
+
+        threading.Thread(
+            target=fetch_again_when_window_closes, args=(self.claude_login_window_process,), daemon=True
+        ).start()
+
     def quit(self):
         self.stop_event.set()
         self.fetch_now_event.set()
@@ -2115,6 +2558,9 @@ class UsageTrayApp:
         if self.add_account_requested_event.is_set():
             self.add_account_requested_event.clear()
             self.add_account()
+        if self.relogin_all_requested_event.is_set():
+            self.relogin_all_requested_event.clear()
+            self.account_panel.confirm_relogin_all()
         if not self.stop_event.is_set():
             self.tk_root.after(200, self.watch_for_tray_icon_clicks)
 
@@ -2153,6 +2599,7 @@ class UsageTrayApp:
 
     def run(self):
         threading.Thread(target=self.fetch_live_usage_forever, daemon=True).start()
+        threading.Thread(target=self.keep_windows_running_forever, daemon=True).start()
         # The tray icon runs on its own thread; tkinter must own the main thread.
         self.tray_icon.run_detached()
         self.tray_icon.visible = True

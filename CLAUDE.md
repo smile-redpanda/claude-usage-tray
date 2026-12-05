@@ -44,7 +44,12 @@ Remote: `https://github.com/ekkSoft/claude-usage-tray`. No tests or lint config.
   o'clock), short needle (always green) = usage left (full turn = 100%), the account name letter-spaced on the face
   above the hub like a watch brand (red when signed out); a small chronograph-style sub-dial at 6 o'clock
   (`MINI_CLOCK_SUB_DIAL_*`; two small needles and a hub on a plain dark disc, no rim or ticks) shows the other window (the week under the 5-hour dial and the other way round, its
-  needle colors say which). Drag it from anywhere; a click without dragging on the
+  needle colors say which). Whichever dial shows the 5-hour window also gets a hairline blue needle (the time needle's blue) per other
+  (not selected) account whose 5-hour window is still running (`MINI_CLOCK_OTHER_ACCOUNT_NEEDLE_COLOR`), shaped like a
+  stopwatch's seconds hand (`draw_other_account_needle`): drawn over the main needles, reaching past the time needle's
+  tip, with a hollow counterweight ring on the tail side, so it still shows when it lies right on the time needle; its time
+  left from its latest `fiveHourResetsAt` in `usage-history.jsonl` (a window's reset time never moves until it
+  resets; after that the next window starts only with that account's next message, so it's left out). Drag it from anywhere; a click without dragging on the
   name opens `AccountPanel` (above the clock); on the sub-dial it swaps the big dial and the sub-dial (5-hour
   window ⇄ week); on the crown or anywhere else it goes back to the full label (hand cursor over the crown, the
   sub-dial and the name). Week on the big dial: full circle = 7 days, day + 6-hour ticks, long
@@ -57,7 +62,10 @@ Remote: `https://github.com/ekkSoft/claude-usage-tray`. No tests or lint config.
 - Each successful fetch also appends a line to `~/.claude/usage-history.jsonl` (`at`, `accountFolder`,
   `fiveHourPercentUsed`, `fiveHourResetsAt`; kept 24 h). Hovering over the "⚡ 081% (03%)" text or the usage-left bar
   pops up `UsageHistoryGraph` above the label: 5-hour usage left over the last 10 h (two windows), one column per
-  fetch in the usage colors, gaps > 10 min left empty, dashed blue lines at window resets, hours along the bottom.
+  fetch in the usage colors, gaps > 10 min left empty, dashed blue lines at window resets, a blue "expected" line per window (even pace:
+  100% left at its start to 0% at its reset, drawn up to now) with a dark blue area under it
+  (`HISTORY_GRAPH_EXPECTED_AREA_COLOR`), both behind the columns: where they show above the columns, usage is running ahead of the pace (overlapping windows are a glitch of a fetch right at a reset: the one fewer
+  fetches reported is dropped), hours along the bottom.
 - Accounts: the default login (`~/.claude`) plus extra ones from `~/.claude/usage-tray-settings.json`
   (`defaultAccountName`, `extraAccounts` [{name, folder}], `selectedAccountName`). The user's: "fin"
   (fin.eakalak@gmail.com, `~/.claude`) and "dev" (dev.eakalak@gmail.com, `~/.claude-dev`, i.e. `CLAUDE_CONFIG_DIR`).
@@ -65,15 +73,33 @@ Remote: `https://github.com/ekkSoft/claude-usage-tray`. No tests or lint config.
   unless logged in); it opens `AccountPanel` above the label: click a row to select it (closes the panel); per account a button by its
   login state (`read_login_state`, from `.credentials.json` expiry times only: `expiresAt` / `refreshTokenExpiresAt`,
   in ms): "in" → "Log out" (console running `claude auth logout`), "expired" (access token ran out, refresh token
-  still good, or the last fetch got 401) → "Renew" (hidden `claude auth status`, which makes Claude Code renew the
-  token), "out" → "Log in" (console running `claude auth login`); all with that account's `CLAUDE_CONFIG_DIR`. An
+  still good, or the last fetch got 401) → "Renew" (hidden `RENEW_LOGIN_COMMAND`: `claude -p` with a model that
+  doesn't exist, so Claude Code renews the token first and then stops, sending nothing; `claude auth status` does NOT
+  renew, it only marks the token expired). While it runs the row says "renewing…"; if the token is still expired
+  afterwards the saved login was turned down: "can't renew: log in again" + "Log in" and a notification, until the
+  credentials file changes. "out" → "Log in" (console running `claude auth login`); all with that account's `CLAUDE_CONFIG_DIR`. An
   account not used in Claude Code for hours shows "expired": its token lasts ~8 h. Each row also shows
   the time left in that account's 5-hour window from its latest line in `usage-history.jsonl` ("1h 25m left" / "n/a", right-aligned).
   Cross-check (`find_suspicious_account_pairs`): two accounts whose latest entries have the same 5-hour % and reset
   time (within a minute), or the same email, get an orange "⚠ … the numbers may be wrong (same login in both?)"
   alert under the rows: different accounts never match, so one was likely fetched with the other's login.
+  Under the rows (and in the tray menu) "Log out all & log in again" (`open_relogin_all_window`), behind an OK /
+  Cancel box (Cancel default): it writes `~/.claude/usage-tray-relogin-all.cmd` and runs it in one console: `claude
+  auth logout` for every account, then per account a pause ("make sure claude.ai in the browser is signed in as
+  <email>": the login takes whichever account the browser has, which is how two accounts end up sharing one) and
+  `claude auth login`, each with its `CLAUDE_CONFIG_DIR`. The emails are read before logging out.
   The
   email comes from `.claude.json` (no token in it). Snapshots of another account (by `accountFolder`) are ignored.
+- Tray menu → "Keep 5-hour window running": a check mark per account (`keepWindowRunningAccounts` in the settings).
+  A thread (`keep_windows_running_forever`, every 60 s) looks at each checked account's latest `fiveHourResetsAt` in
+  `usage-history.jsonl`; once that is 1 min past (or there is none) it runs, hidden, `claude -p hi --model haiku
+  --tools "" --strict-mcp-config --no-session-persistence` as that account (its `CLAUDE_CONFIG_DIR`, from the empty
+  folder `~/.claude/keep-window-running`), which starts the next window, then, 60 s later (fetched at once it still showed
+  no window), fetches that account once so the new reset time is known (the selected account: via `fetch_now_event`). At most one try per account per 10 min; skipped
+  when signed out. Each try is logged to `~/.claude/usage-tray-keep-window-running.log`. The user switches it off
+  before sleeping; while the PC sleeps nothing runs anyway.
+  On the mini clock a small alarm bell at 9 o'clock (`MINI_CLOCK_BELL_*`, drawn under the needles) shows it for the
+  selected account (green on, gray off); clicking it (spot "bell" in `mini_clock_spot_at`) switches it.
 - Tray icon shows the 5-hour % (green < 70, orange ≥ 70, red ≥ 90). Notifications once per 5-hour window at 70%
   and 30 min left (remembered in `~/.claude/usage-tray-shown-warnings.json`). Single instance via a named mutex.
   System DPI awareness (per-monitor made it land on the second monitor); placement corrections are logged to
